@@ -43,6 +43,10 @@ const DEFAULT_CONFIG = {
   cacheDropThreshold: 0.5,
   cacheExpiryGapSeconds: 300,
   contextWarnRatio: 0.75,
+  stepDropDelta: 0.25,
+  stepDropMinUncachedTokens: 8000,
+  stepDropMinCacheLossTokens: 5000,
+  stepDropCacheRetentionRatio: 0.85,
 };
 
 const TOOL_LABELS = {
@@ -59,6 +63,8 @@ const TOOL_LABELS = {
   update_steps: "进度",
   update_focus: "进度",
   ask_question: "提问",
+  exit_plan_mode: "交接执行",
+  enter_plan_mode: "回退规划",
 };
 
 function loadConfig() {
@@ -84,6 +90,39 @@ function lookupContextLimit(modelName, cfg) {
     }
   }
   return null;
+}
+
+function formatModelShort(modelName) {
+  if (!modelName) return "";
+  const raw = String(modelName).trim();
+  const lowered = raw.toLowerCase();
+  const g4Match = lowered.match(/^gemini-4-([a-z0-9]+)(?:-(.+))?$/);
+  if (g4Match) {
+    const family = g4Match[1].charAt(0).toUpperCase() + g4Match[1].slice(1);
+    const suffix = g4Match[2]
+      ? " " +
+        g4Match[2]
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+          .join(" ")
+      : "";
+    return `${family}${suffix}`;
+  }
+  const gLegacy = lowered.match(/^gemini-([0-9.]+)(?:-(.+))?$/);
+  if (gLegacy) {
+    const ver = gLegacy[1];
+    const suffix = gLegacy[2]
+      ? " " +
+        gLegacy[2]
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+          .join(" ")
+      : "";
+    return `Gemini ${ver}${suffix}`;
+  }
+  return raw;
 }
 
 function fmtTok(n) {
@@ -115,17 +154,27 @@ function extractUserPrompt(content) {
 
 function summarizeAction(toolCalls) {
   if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
-    return { actionLabel: "回复", isReply: true };
+    return { actionLabel: "回复", isReply: true, handoffAction: null };
   }
   const names = toolCalls
     .map((t) => (t && typeof t.name === "string" ? t.name : ""))
     .filter(Boolean);
   if (names.length === 0) {
-    return { actionLabel: "工具", isReply: false };
+    return { actionLabel: "工具", isReply: false, handoffAction: null };
   }
+  const hasExitPlan = names.includes("exit_plan_mode");
+  const hasEnterPlan = names.includes("enter_plan_mode");
+  const handoffAction = hasExitPlan ? "to_execute" : hasEnterPlan ? "to_plan" : null;
+
   // Ignore pure UI bookkeeping tools if paired with a substantive tool
   const substantive = names.filter((n) => n !== "update_steps" && n !== "update_focus");
   const effective = substantive.length > 0 ? substantive : names;
+  if (hasExitPlan) {
+    return { actionLabel: TOOL_LABELS.exit_plan_mode, isReply: false, handoffAction };
+  }
+  if (hasEnterPlan) {
+    return { actionLabel: TOOL_LABELS.enter_plan_mode, isReply: false, handoffAction };
+  }
 
   const mapped = effective.map((n) => TOOL_LABELS[n] || n.replace(/_/g, " "));
   const unique = [...new Set(mapped)];
@@ -135,11 +184,13 @@ function summarizeAction(toolCalls) {
     return {
       actionLabel: effective.length > 1 ? `${label}×${effective.length}` : label,
       isReply: false,
+      handoffAction,
     };
   }
   return {
     actionLabel: `${unique[0]}+${unique[1]}`,
     isReply: false,
+    handoffAction,
   };
 }
 
@@ -153,7 +204,8 @@ function objectiveDropFacts(curr, prev, gapThresholdSec) {
     if (gap >= gapThresholdSec) facts.push(`距上次 ${fmtDuration(gap)}`);
   }
   if (curr.model && prev.model && curr.model !== prev.model) {
-    facts.push("模型切换");
+    const short = formatModelShort(curr.model);
+    facts.push(short ? `切至 ${short}` : "模型切换");
   }
   if (prev.isCompactionStep) {
     facts.push("上下文压缩");
@@ -161,6 +213,31 @@ function objectiveDropFacts(curr, prev, gapThresholdSec) {
     facts.push("上下文缩减");
   }
   return facts;
+}
+
+function detectStepDrop(curr, prev, cfg, sameModelCompare = false) {
+  if (!prev || curr.isCompactionStep || prev.isCompactionStep || curr.compaction) {
+    return null;
+  }
+  const delta = prev.hitRate - curr.hitRate;
+  const cacheLost = prev.cacheReadTokens - curr.cacheReadTokens;
+  if (
+    delta >= cfg.stepDropDelta &&
+    curr.inputTokens >= cfg.stepDropMinUncachedTokens &&
+    cacheLost >= cfg.stepDropMinCacheLossTokens &&
+    curr.cacheReadTokens < prev.cacheReadTokens * cfg.stepDropCacheRetentionRatio
+  ) {
+    return {
+      seq: curr.seq,
+      prevHitRate: prev.hitRate,
+      currHitRate: curr.hitRate,
+      uncachedTokens: curr.inputTokens,
+      cacheLostTokens: cacheLost,
+      sameModelCompare: Boolean(sameModelCompare),
+      facts: objectiveDropFacts(curr, prev, cfg.cacheExpiryGapSeconds),
+    };
+  }
+  return null;
 }
 
 function readActiveRecord() {
@@ -237,7 +314,26 @@ function discoverConversations() {
     .slice(0, 12);
 }
 
-function parseTranscript(transcriptPath) {
+let transcriptCache = null;
+
+function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
+  const cfgKey = JSON.stringify(cfg);
+  let fileStat = null;
+  try {
+    fileStat = fs.statSync(transcriptPath);
+    if (
+      transcriptCache &&
+      transcriptCache.path === transcriptPath &&
+      transcriptCache.mtimeMs === fileStat.mtimeMs &&
+      transcriptCache.size === fileStat.size &&
+      transcriptCache.cfgKey === cfgKey
+    ) {
+      return transcriptCache.result;
+    }
+  } catch {
+    // fallback to readFileSync
+  }
+
   const raw = fs.readFileSync(transcriptPath, "utf-8");
   const lines = raw.split(/\r?\n/);
   const planners = [];
@@ -246,6 +342,11 @@ function parseTranscript(transcriptPath) {
   let turnCounter = 0;
   let sawCompactionMarker = false;
   let pendingCompactionStep = null;
+  let hasOrchestration = false;
+  let currentPhase = null;
+  let plannerModel = "";
+  let executorModel = "";
+  const lastStepByModel = new Map();
 
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -269,6 +370,9 @@ function parseTranscript(transcriptPath) {
         item.source === "USER_EXPLICIT" ||
         (typeof item.content === "string" && item.content.includes("<USER_REQUEST>"));
       if (isExplicit) {
+        if (hasOrchestration) {
+          currentPhase = "plan";
+        }
         turnCounter += 1;
         currentTurn = {
           turnNumber: turnCounter,
@@ -276,6 +380,21 @@ function parseTranscript(transcriptPath) {
           steps: [],
         };
         turns.push(currentTurn);
+      }
+    } else if (item.type === "SYSTEM_MESSAGE") {
+      const sysContent = String(item.content || "");
+      if (
+        sysContent.includes("Plan mode is off") ||
+        sysContent.includes("runs on the execution model")
+      ) {
+        hasOrchestration = true;
+        currentPhase = "execute";
+      } else if (
+        sysContent.includes("[plan review]") ||
+        sysContent.includes("Plan mode is on")
+      ) {
+        hasOrchestration = true;
+        currentPhase = "plan";
       }
     } else if (isCompactionType) {
       const inputTokens = Number(item.input_tokens || 0);
@@ -300,14 +419,19 @@ function parseTranscript(transcriptPath) {
       const compaction = {
         fromTokens: totalInput,
         toTokens: null,
+        kind: "explicit",
       };
+      const model = String(item.model || "");
       const stepObj = {
         stepIndex,
         seq: currentTurn.steps.length + 1,
         actionLabel: "压缩",
         isReply: false,
         isCompactionStep: true,
-        model: String(item.model || ""),
+        model,
+        modelLabel: formatModelShort(model),
+        phase: currentPhase,
+        handoffAction: null,
         createdAt: item.created_at || null,
         inputTokens,
         cacheReadTokens,
@@ -315,9 +439,12 @@ function parseTranscript(transcriptPath) {
         totalInput,
         hitRate: totalInput > 0 ? cacheReadTokens / totalInput : 0,
         compaction,
+        handoff: null,
+        drop: null,
       };
       planners.push(stepObj);
       currentTurn.steps.push(stepObj);
+      if (model) lastStepByModel.set(model, stepObj);
       pendingCompactionStep = stepObj;
       sawCompactionMarker = false;
     } else if (item.type === "PLANNER_RESPONSE") {
@@ -337,7 +464,10 @@ function parseTranscript(transcriptPath) {
       }
 
       const totalInput = inputTokens + cacheReadTokens;
+      const model = String(item.model || "");
       const prevPlanner = planners.length > 0 ? planners[planners.length - 1] : null;
+      const isSameModelAsPrev =
+        !prevPlanner || !model || !prevPlanner.model || prevPlanner.model === model;
       let compaction = null;
       if (pendingCompactionStep && pendingCompactionStep.compaction) {
         // Backfill the true post-compaction context size onto the CHECKPOINT step itself
@@ -346,23 +476,47 @@ function parseTranscript(transcriptPath) {
       } else if (prevPlanner && prevPlanner.totalInput > 0 && totalInput < prevPlanner.totalInput) {
         const dropAbs = prevPlanner.totalInput - totalInput;
         const dropRatio = dropAbs / prevPlanner.totalInput;
-        if (sawCompactionMarker || (dropRatio >= 0.2 && dropAbs >= 10_000)) {
+        if (sawCompactionMarker) {
           compaction = {
             fromTokens: prevPlanner.totalInput,
             toTokens: totalInput,
+            kind: "explicit",
+          };
+        } else if (isSameModelAsPrev && dropRatio >= 0.2 && dropAbs >= 10_000) {
+          compaction = {
+            fromTokens: prevPlanner.totalInput,
+            toTokens: totalInput,
+            kind: "inferred",
           };
         }
       }
       sawCompactionMarker = false;
 
-      const { actionLabel, isReply } = summarizeAction(item.tool_calls);
+      const { actionLabel, isReply, handoffAction } = summarizeAction(item.tool_calls);
+      let stepPhase = currentPhase;
+      if (handoffAction === "to_execute") {
+        hasOrchestration = true;
+        stepPhase = "plan";
+        if (!plannerModel && model) plannerModel = model;
+      } else if (handoffAction === "to_plan") {
+        hasOrchestration = true;
+        stepPhase = "execute";
+        if (!executorModel && model) executorModel = model;
+      } else {
+        if (stepPhase === "execute" && !executorModel && model) executorModel = model;
+        else if (stepPhase === "plan" && !plannerModel && model) plannerModel = model;
+      }
+
       const stepObj = {
         stepIndex,
         seq: currentTurn.steps.length + 1,
         actionLabel,
         isReply,
         isCompactionStep: false,
-        model: String(item.model || ""),
+        model,
+        modelLabel: formatModelShort(model),
+        phase: stepPhase,
+        handoffAction,
         createdAt: item.created_at || null,
         inputTokens,
         cacheReadTokens,
@@ -370,9 +524,71 @@ function parseTranscript(transcriptPath) {
         totalInput,
         hitRate: totalInput > 0 ? cacheReadTokens / totalInput : 0,
         compaction,
+        handoff: null,
+        drop: null,
       };
+
+      const prevSameModel = model ? lastStepByModel.get(model) || null : null;
+      const isModelSwitch = Boolean(
+        prevPlanner && model && prevPlanner.model && model !== prevPlanner.model
+      );
+      const isOrchHandoff = Boolean(
+        isModelSwitch &&
+          (hasOrchestration ||
+            prevPlanner.handoffAction ||
+            (stepObj.phase && prevPlanner.phase && stepObj.phase !== prevPlanner.phase))
+      );
+
+      if (isOrchHandoff) {
+        const handoffBase = {
+          fromModel: prevPlanner.model,
+          fromModelLabel: prevPlanner.modelLabel || formatModelShort(prevPlanner.model),
+          toModel: model,
+          toModelLabel: stepObj.modelLabel,
+          fromPhase: prevPlanner.phase,
+          toPhase: stepObj.phase,
+          uncachedTokens: inputTokens,
+          reusedCacheTokens: cacheReadTokens,
+        };
+        if (!prevSameModel) {
+          stepObj.handoff = { kind: "cold_start", ...handoffBase };
+          stepObj.drop = null;
+        } else {
+          stepObj.handoff = { kind: "resume", ...handoffBase };
+          stepObj.drop = detectStepDrop(stepObj, prevSameModel, cfg, true);
+        }
+      } else {
+        stepObj.drop = detectStepDrop(stepObj, prevPlanner, cfg, false);
+      }
+
       planners.push(stepObj);
       currentTurn.steps.push(stepObj);
+      if (model) lastStepByModel.set(model, stepObj);
+
+      if (handoffAction === "to_execute") {
+        currentPhase = "execute";
+      } else if (handoffAction === "to_plan") {
+        currentPhase = "plan";
+      }
+    }
+  }
+
+  if (hasOrchestration) {
+    for (const s of planners) {
+      if (!s.phase && s.model) {
+        if (plannerModel && s.model === plannerModel) s.phase = "plan";
+        else if (executorModel && s.model === executorModel) s.phase = "execute";
+      }
+      if (s.handoff) {
+        if (!s.handoff.fromPhase && s.handoff.fromModel) {
+          if (plannerModel && s.handoff.fromModel === plannerModel) s.handoff.fromPhase = "plan";
+          else if (executorModel && s.handoff.fromModel === executorModel) s.handoff.fromPhase = "execute";
+        }
+        if (!s.handoff.toPhase && s.handoff.toModel) {
+          if (plannerModel && s.handoff.toModel === plannerModel) s.handoff.toPhase = "plan";
+          else if (executorModel && s.handoff.toModel === executorModel) s.handoff.toPhase = "execute";
+        }
+      }
     }
   }
 
@@ -386,21 +602,89 @@ function parseTranscript(transcriptPath) {
     const turnCompaction =
       compactedSteps.length > 0 ? compactedSteps[compactedSteps.length - 1].compaction : null;
     const isCompactionOnly = t.steps.every((s) => s.isCompactionStep);
+    const dropSteps = t.steps.filter((s) => s.drop !== null);
+    let worstDrop = null;
+    for (const s of dropSteps) {
+      if (
+        !worstDrop ||
+        s.drop.cacheLostTokens > worstDrop.cacheLostTokens ||
+        (s.drop.cacheLostTokens === worstDrop.cacheLostTokens &&
+          s.drop.uncachedTokens > worstDrop.uncachedTokens)
+      ) {
+        worstDrop = s.drop;
+      }
+    }
+
+    const breakdownMap = new Map();
+    for (const s of t.steps) {
+      if (!s.model) continue;
+      const key = `${s.phase || ""}|${s.model}`;
+      let entry = breakdownMap.get(key);
+      if (!entry) {
+        entry = {
+          model: s.model,
+          modelLabel: s.modelLabel || formatModelShort(s.model),
+          phase: s.phase || null,
+          stepCount: 0,
+          inputTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          hitRate: 0,
+        };
+        breakdownMap.set(key, entry);
+      }
+      entry.stepCount += 1;
+      entry.inputTokens += s.inputTokens;
+      entry.cacheReadTokens += s.cacheReadTokens;
+      entry.outputTokens += s.outputTokens;
+    }
+    const modelBreakdown = Array.from(breakdownMap.values()).map((e) => {
+      const tot = e.inputTokens + e.cacheReadTokens;
+      return { ...e, hitRate: tot > 0 ? e.cacheReadTokens / tot : 0 };
+    });
+
+    const handoffSteps = t.steps.filter((s) => s.handoff !== null);
+    const lastHandoff =
+      handoffSteps.length > 0 ? handoffSteps[handoffSteps.length - 1].handoff : null;
+
     return {
       turnNumber: t.turnNumber,
       prompt: t.prompt,
       stepCount: t.steps.length,
       hitRate: sumTotal > 0 ? sumCache / sumTotal : 0,
+      inputTokens: sumIn,
       outputTokens: sumOut,
       latestTotalInput: last.totalInput,
       updatedAt: last.createdAt,
       isCompactionOnly,
       compaction: turnCompaction,
+      dropCount: dropSteps.length,
+      worstDrop,
+      modelBreakdown,
+      lastHandoff,
       steps: t.steps,
     };
   });
 
-  return { planners, turns: nonEmptyTurns };
+  const result = {
+    planners,
+    turns: nonEmptyTurns,
+    orchestrationMeta: {
+      enabled: hasOrchestration,
+      plannerModel,
+      executorModel,
+    },
+  };
+  if (fileStat) {
+    transcriptCache = {
+      path: transcriptPath,
+      mtimeMs: fileStat.mtimeMs,
+      size: fileStat.size,
+      cfgKey,
+      result,
+    };
+  }
+  return result;
 }
 
 function computeMetrics(requestedConvId) {
@@ -426,11 +710,13 @@ function computeMetrics(requestedConvId) {
       error: "尚未发现本地会话日志（发一条消息后点击刷新）",
       conversationId: null,
       model: "",
+      modelLabel: "",
       updatedAt: null,
       isFirstStep: false,
       turnNumber: 0,
       turnSteps: 0,
       turnHitRate: 0,
+      turnInputTokens: 0,
       turnOutputTokens: 0,
       latestInputTokens: 0,
       latestCacheReadTokens: 0,
@@ -441,22 +727,30 @@ function computeMetrics(requestedConvId) {
       contextWarnRatio: cfg.contextWarnRatio,
       cacheDropThreshold: cfg.cacheDropThreshold,
       dropFacts: [],
+      currentTurnDrop: null,
+      currentTurnDropCount: 0,
+      currentTurnHandoff: null,
+      currentTurnModels: [],
+      orchestration: null,
+      tighterContextWarn: null,
       recentTurns: [],
     };
   }
 
-  const { planners, turns } = parseTranscript(target.transcriptPath);
+  const { planners, turns, orchestrationMeta } = parseTranscript(target.transcriptPath, cfg);
   if (planners.length === 0 || turns.length === 0) {
     return {
       ok: false,
       error: "当前会话尚无模型调用记录",
       conversationId: target.id,
       model: "",
+      modelLabel: "",
       updatedAt: null,
       isFirstStep: false,
       turnNumber: 0,
       turnSteps: 0,
       turnHitRate: 0,
+      turnInputTokens: 0,
       turnOutputTokens: 0,
       latestInputTokens: 0,
       latestCacheReadTokens: 0,
@@ -467,6 +761,12 @@ function computeMetrics(requestedConvId) {
       contextWarnRatio: cfg.contextWarnRatio,
       cacheDropThreshold: cfg.cacheDropThreshold,
       dropFacts: [],
+      currentTurnDrop: null,
+      currentTurnDropCount: 0,
+      currentTurnHandoff: null,
+      currentTurnModels: [],
+      orchestration: null,
+      tighterContextWarn: null,
       recentTurns: [],
     };
   }
@@ -486,18 +786,105 @@ function computeMetrics(requestedConvId) {
     }
   }
 
+  const modelLabel = formatModelShort(latestModel);
+  const distinctModels = [];
+  const seenModelSet = new Set();
+  const lastByModel = new Map();
+  for (const p of planners) {
+    if (!p.model) continue;
+    lastByModel.set(p.model, p);
+    if (!seenModelSet.has(p.model)) {
+      seenModelSet.add(p.model);
+      distinctModels.push(p.model);
+    }
+  }
+  if (
+    orchestrationMeta.enabled &&
+    orchestrationMeta.plannerModel &&
+    orchestrationMeta.executorModel
+  ) {
+    distinctModels.sort((a, b) => {
+      const rank = (m) =>
+        m === orchestrationMeta.plannerModel ? 0 : m === orchestrationMeta.executorModel ? 1 : 2;
+      return rank(a) - rank(b);
+    });
+  }
+  const sessionModels = distinctModels.map((m) => {
+    const lastStep = lastByModel.get(m) || null;
+    return {
+      model: m,
+      modelLabel: formatModelShort(m),
+      role: orchestrationMeta.enabled
+        ? m === orchestrationMeta.plannerModel
+          ? "plan"
+          : m === orchestrationMeta.executorModel
+            ? "execute"
+            : null
+        : null,
+      contextLimit: lookupContextLimit(m, cfg),
+      isCurrent: m === latestModel,
+      latestTotalInput: lastStep ? lastStep.totalInput : 0,
+      latestCacheReadTokens: lastStep ? lastStep.cacheReadTokens : 0,
+      latestHitRate: lastStep ? lastStep.hitRate : 0,
+      latestUpdatedAt: lastStep ? lastStep.createdAt : null,
+    };
+  });
+  const primaryModel =
+    orchestrationMeta.enabled && orchestrationMeta.plannerModel
+      ? orchestrationMeta.plannerModel
+      : latestModel;
+  const orchestration = {
+    enabled: orchestrationMeta.enabled,
+    currentPhase: latest.phase || null,
+    primaryModel,
+    models: sessionModels,
+  };
+
   const isFirstStep = planners.length === 1 && latest.cacheReadTokens === 0;
   const firstInTurn = currentTurn.steps[0];
   const firstIdx = planners.indexOf(firstInTurn);
   const refPrev = firstIdx > 0 ? planners[firstIdx - 1] : prev;
 
-  const dropFacts =
-    !isFirstStep && currentTurn.hitRate < cfg.cacheDropThreshold
-      ? objectiveDropFacts(firstInTurn, refPrev, cfg.cacheExpiryGapSeconds)
-      : [];
+  const currentTurnDrop = !isFirstStep ? currentTurn.worstDrop : null;
+  const currentTurnHandoff = !isFirstStep ? currentTurn.lastHandoff || null : null;
+  const rawDropFacts = [];
+  if (!isFirstStep) {
+    if (currentTurn.hitRate < cfg.cacheDropThreshold && !firstInTurn.handoff) {
+      rawDropFacts.push(...objectiveDropFacts(firstInTurn, refPrev, cfg.cacheExpiryGapSeconds));
+    }
+    if (currentTurnDrop && Array.isArray(currentTurnDrop.facts)) {
+      rawDropFacts.push(...currentTurnDrop.facts);
+    }
+  }
+  const dropFacts = [...new Set(rawDropFacts)];
 
   const contextLimit = lookupContextLimit(latestModel, cfg);
   const contextRatio = contextLimit ? latest.totalInput / contextLimit : null;
+
+  let tighterContextWarn = null;
+  if (contextLimit !== null) {
+    let tightest = null;
+    for (const m of sessionModels) {
+      if (m.model === latestModel || m.contextLimit === null || m.contextLimit >= contextLimit) {
+        continue;
+      }
+      if (!tightest || m.contextLimit < tightest.contextLimit) {
+        tightest = m;
+      }
+    }
+    if (tightest) {
+      const tightRatio = latest.totalInput / tightest.contextLimit;
+      if (tightRatio >= cfg.contextWarnRatio) {
+        tighterContextWarn = {
+          model: tightest.model,
+          modelLabel: tightest.modelLabel,
+          role: tightest.role,
+          contextLimit: tightest.contextLimit,
+          ratio: tightRatio,
+        };
+      }
+    }
+  }
 
   const currentTurnCompaction =
     currentTurn.compaction ||
@@ -509,11 +896,13 @@ function computeMetrics(requestedConvId) {
     ok: true,
     conversationId: target.id,
     model: latestModel,
+    modelLabel,
     updatedAt: latest.createdAt,
     isFirstStep,
     turnNumber: currentTurn.turnNumber,
     turnSteps: currentTurn.stepCount,
     turnHitRate: currentTurn.hitRate,
+    turnInputTokens: currentTurn.inputTokens,
     turnOutputTokens: currentTurn.outputTokens,
     latestInputTokens: latest.inputTokens,
     latestCacheReadTokens: latest.cacheReadTokens,
@@ -524,13 +913,19 @@ function computeMetrics(requestedConvId) {
     contextWarnRatio: cfg.contextWarnRatio,
     cacheDropThreshold: cfg.cacheDropThreshold,
     dropFacts,
+    currentTurnDrop,
+    currentTurnDropCount: !isFirstStep ? currentTurn.dropCount || 0 : 0,
+    currentTurnHandoff,
+    currentTurnModels: currentTurn.modelBreakdown || [],
+    orchestration,
+    tighterContextWarn,
     currentTurnCompaction,
     recentTurns: turns.slice(-10).reverse(),
   };
 }
 
 const server = new Server(
-  { name: "cache-hit-monitor", version: "0.3.0" },
+  { name: "cache-hit-monitor", version: "0.4.0" },
   { capabilities: { tools: {}, resources: {} } }
 );
 

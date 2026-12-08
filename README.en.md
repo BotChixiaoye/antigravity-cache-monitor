@@ -15,11 +15,19 @@ A **simple, focused little tool** for **Google Antigravity** — it does one thi
 
 ## Key Features & Principles
 
-- **Zero Context Intrusion & Zero Cache Busting**: Runs in Antigravity's right side pane (`aux_pane` -> `Cache Monitor`). Data polling uses an `app-only` MCP tool invisible to the model, and the background `PostInvocation` hook only records the active transcript path locally and always returns `{}`.
-- **100% Ground-Truth Metrics**: Reads server-reported fields directly from local `transcript_full.jsonl` (`input_tokens`, `cache_read_tokens`, `output_tokens`, `model`, `created_at`, `tool_calls`, `CHECKPOINT`). No character-based token estimation, no rough composition attribution, and no synthetic counters.
-- **Honest Context Limits**: Displays context bar & percentage only for verified Gemini model limits (`gemini-4-neon*`: `512k`; `gemini-4-carbon/argon/hydrogen`, `gemini-3*`, `gemini-2.5*`: `1M`), warning at `75%`. For all other models, displays the exact absolute token count only.
-- **Compaction-Aware**: Recognizes both standalone `/compact` turns and mid-turn automatic `CHECKPOINT` compactions—preserving the compaction call's real cache hit rate and displaying the exact `before → after` context drop once the next model response arrives (never estimated beforehand).
+- **Zero Context Intrusion & Zero Cache Busting**: Runs in Antigravity's right side pane (`aux_pane` -> `Cache Monitor`). Data polling uses an `app-only` MCP tool invisible to the model, and the background `PostInvocation` hook only records the active transcript path locally and always returns `{}`. The server caches parsed transcripts by `(mtimeMs, size)` and the UI skips redraws when poll payloads are unchanged so hover tooltips never flicker.
+- **100% Ground-Truth Metrics**: Reads server-reported fields directly from local `transcript_full.jsonl` (`input_tokens`, `cache_read_tokens`, `output_tokens`, `model`, `created_at`, `tool_calls`, `CHECKPOINT`). No character-based token estimation and no synthetic counters.
+- **Orchestration & Multi-Model Perspective**: Automatically detects Antigravity `Plan ↔ Execute` handoffs (`exit_plan_mode` / `enter_plan_mode`) and embeds a clickable relay chain in the context card. The main progress bar always displays the selected model's own real measured `totalInput / limit` (never mixing numerator and denominator across models), defaulting to the latest call while keeping a live projection line for the tighter primary model (e.g. `512k`).
+- **Turn-Level Uncached Input & Step Drop Detection**: The hit-rate card aggregates turn-level cache efficiency alongside cumulative uncached input and clickable per-model breakdown pills. Expanded steps group by phase/model and flag real prefix drops using drop delta, uncached volume, and actual `cache_read_tokens` loss—ignoring cold starts, large-file dilution, and first-time orchestration cold handoffs, while surfacing multi-drop counts (`共 N 次骤降` / `↘×N`) and same-model resume comparisons.
+- **Honest Context Limits & Compaction Calibration**: Displays context bar & percentage only for verified Gemini model limits (`gemini-4-neon*`: `512k`; `gemini-4-carbon/argon/hydrogen`, `gemini-3*`, `gemini-2.5*`: `1M`), warning at `75%`. Explicit `/compact` and `CHECKPOINT` events show `✂️ 已压缩` with backfilled `before → after` tokens, while unmarked same-model drops are labeled `↓ 输入缩减` and cross-model switches never trigger false compaction alerts.
 - **Compact Grouped Timeline**: Shows the latest 10 turns auto-following the active conversation; click any turn to expand step-by-step tool actions, cache hit rates, token ratios, and timestamps.
+
+## What's New in v0.4.0
+
+- **Context-First Layout & Interactive Relay Switcher**: Follows the latest measured call by default with a persistent primary-model projection line; click any node in the chain to inspect that model's real measurements.
+- **Turn Uncached Input & Model Breakdown**: Unified turn-level hit-rate card with cumulative uncached tokens and clickable per-phase pills.
+- **Step-Level Cache Drop Tracking**: Pinpoints mid-turn and same-model resume drops with objective facts and multi-drop counts.
+- **Compaction Calibration & Polling Optimizations**: Distinguishes explicit compaction from same-model input reduction, prevents cross-model false positives, and adds server parse caching plus UI poll deduplication.
 
 ## Requirements
 
