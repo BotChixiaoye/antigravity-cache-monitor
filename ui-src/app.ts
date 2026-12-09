@@ -109,10 +109,19 @@ interface TurnEntry {
   steps: StepEntry[];
 }
 
+interface ConversationOption {
+  id: string;
+  title: string;
+  updatedAt: string | null;
+  isActive: boolean;
+}
+
 interface CacheMetrics {
   ok: boolean;
   error?: string;
   conversationId: string | null;
+  pinnedMissing?: boolean;
+  recentConversations?: ConversationOption[];
   model: string;
   modelLabel?: string;
   updatedAt: string | null;
@@ -141,12 +150,14 @@ interface CacheMetrics {
   recentTurns: TurnEntry[];
 }
 
-const app = new App({ name: "Cache Hit Monitor", version: "0.4.0" }, {});
+const app = new App({ name: "Cache Hit Monitor", version: "0.4.1" }, {});
 
 let inFlight = false;
+let pendingFetch = false;
 let latestMetrics: CacheMetrics | null = null;
 let lastMetricsSignature = "";
 let pollTimer: number | null = null;
+let pinnedConversationId: string | null = null;
 let selectedModel: string | null = null;
 let lastConversationId: string | null = null;
 const expandedTurns = new Set<number>();
@@ -189,6 +200,26 @@ function rateToneClass(rate: number, threshold: number, isFirst: boolean): strin
   return "text-warn";
 }
 
+function renderSessionBar(data: CacheMetrics): string {
+  const convs = data.recentConversations || [];
+  const showSessionBar = convs.length >= 2 || pinnedConversationId !== null;
+  if (!showSessionBar) return "";
+  const activeConv = convs.find((c) => c.isActive) || convs[0] || null;
+  const autoLabel = activeConv ? `自动跟随 · ${activeConv.title}` : "自动跟随";
+  return `<div class="session-bar">
+    <span class="session-tag ${pinnedConversationId ? "pinned" : ""}">${pinnedConversationId ? "固定" : "跟随"}</span>
+    <select id="session-select" class="session-select" title="切换查看近期会话">
+      <option value="" ${!pinnedConversationId ? "selected" : ""}>${esc(autoLabel)}</option>
+      ${convs
+        .map(
+          (c) =>
+            `<option value="${esc(c.id)}" ${pinnedConversationId === c.id ? "selected" : ""}>${esc(c.title)} (${fmtTime(c.updatedAt)})${c.isActive ? " ●" : ""}</option>`
+        )
+        .join("")}
+    </select>
+  </div>`;
+}
+
 function render(data: CacheMetrics | null): void {
   const root = document.getElementById("app");
   if (!root) return;
@@ -198,12 +229,15 @@ function render(data: CacheMetrics | null): void {
     return;
   }
 
+  const sessionBarHtml = renderSessionBar(data);
+
   if (!data.ok) {
     root.innerHTML = `
       <div class="header">
         <div class="title">⚡ Cache Monitor</div>
         <button id="btn-refresh" class="btn">刷新</button>
       </div>
+      ${sessionBarHtml}
       <div class="empty">${esc(data.error || "暂无可用会话日志")}</div>
     `;
     bindEvents();
@@ -235,8 +269,12 @@ function render(data: CacheMetrics | null): void {
   let rateClass = "good";
   let rateLabel = `${(data.turnHitRate * 100).toFixed(1)}%`;
   if (data.isFirstStep) {
-    rateClass = "neutral";
-    rateLabel = "首次请求";
+    if (data.latestCacheReadTokens === 0) {
+      rateClass = "neutral-text";
+      rateLabel = "首次请求";
+    } else {
+      rateClass = data.turnHitRate >= 0.75 ? "good" : "neutral";
+    }
   } else if (data.turnHitRate < data.cacheDropThreshold) {
     rateClass = "bad";
   } else if (data.turnHitRate < 0.75) {
@@ -388,7 +426,7 @@ function render(data: CacheMetrics | null): void {
   const turnsHtml = data.recentTurns
     .map((t) => {
       const isOpen = expandedTurns.has(t.turnNumber);
-      const isFirstTurnCold = t.turnNumber === 1 && t.stepCount === 1 && t.hitRate === 0;
+      const isFirstTurnCold = t.turnNumber === 1 && t.stepCount === 1 && t.hitRate < 0.75;
       const tCls = rateToneClass(t.hitRate, data.cacheDropThreshold, isFirstTurnCold);
       const isCompactOnly = Boolean(t.isCompactionOnly);
       const isInferredCompact = Boolean(t.compaction && t.compaction.kind === "inferred");
@@ -452,7 +490,7 @@ function render(data: CacheMetrics | null): void {
                   }
                 }
                 const sCold =
-                  (t.turnNumber === 1 && s.seq === 1 && s.cacheReadTokens === 0) ||
+                  (t.turnNumber === 1 && s.seq === 1 && s.hitRate < 0.75) ||
                   (s.handoff?.kind === "cold_start" && s.cacheReadTokens === 0);
                 const sCls = rateToneClass(s.hitRate, data.cacheDropThreshold, sCold);
                 const badgeCls = s.isCompactionStep
@@ -568,11 +606,12 @@ function render(data: CacheMetrics | null): void {
       </div>
       <button id="btn-refresh" class="btn" title="立即刷新">刷新</button>
     </div>
+    ${sessionBarHtml}
 
     <div class="card">
       <div class="card-label">
         <span>当前窗口上下文</span>
-        <span class="muted">${esc(ctxLimitLabel)}</span>
+        <span class="muted" title="${esc(ctxLimitLabel)}">${esc(ctxLimitLabel)}</span>
       </div>
       ${orchBarHtml}
       ${ctxHtml}
@@ -611,6 +650,14 @@ function bindEvents(): void {
       void fetchLatest();
     });
   }
+  const sel = document.getElementById("session-select") as HTMLSelectElement | null;
+  if (sel) {
+    sel.addEventListener("change", () => {
+      pinnedConversationId = sel.value || null;
+      lastMetricsSignature = "";
+      void fetchLatest();
+    });
+  }
   const modelBtns = document.querySelectorAll<HTMLButtonElement>("button[data-model]");
   modelBtns.forEach((el) => {
     el.addEventListener("click", () => {
@@ -633,15 +680,21 @@ function bindEvents(): void {
 }
 
 async function fetchLatest(): Promise<void> {
-  if (inFlight) return;
+  if (inFlight) {
+    pendingFetch = true;
+    return;
+  }
   inFlight = true;
   try {
     const res = await app.callServerTool({
       name: "get_cache_metrics",
-      arguments: {},
+      arguments: pinnedConversationId ? { conversationId: pinnedConversationId } : {},
     });
     const sc = (res as { structuredContent?: CacheMetrics }).structuredContent;
     if (sc) {
+      if (sc.pinnedMissing) {
+        pinnedConversationId = null;
+      }
       const sig = JSON.stringify(sc);
       latestMetrics = sc;
       if (sig !== lastMetricsSignature) {
@@ -653,6 +706,10 @@ async function fetchLatest(): Promise<void> {
     // Ignore transient poll aborts when view closes/reloads
   } finally {
     inFlight = false;
+    if (pendingFetch) {
+      pendingFetch = false;
+      void fetchLatest();
+    }
   }
 }
 

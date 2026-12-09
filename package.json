@@ -1,6 +1,6 @@
 {
   "name": "antigravity-cache-hit-monitor",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Lightweight Google Antigravity plugin (MCP App) to monitor real Prompt Cache hit rates, context window usage, and compaction events in the side pane.",
   "license": "MIT",
   "private": true,

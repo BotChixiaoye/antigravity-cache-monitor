@@ -150,6 +150,46 @@ const html = `<!doctype html>
   .btn:hover {
     background: var(--color-background-tertiary, rgba(148,163,184,0.24));
   }
+  .session-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    border-radius: 8px;
+    background: var(--color-background-secondary, rgba(148,163,184,0.08));
+    border: 1px solid var(--color-border-primary, rgba(148,163,184,0.18));
+  }
+  .session-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--color-background-tertiary, rgba(148,163,184,0.16));
+    color: var(--color-text-secondary, #9ca3af);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .session-tag.pinned {
+    background: rgba(56, 189, 248, 0.16);
+    color: var(--color-text-info, #0284c7);
+  }
+  .session-select {
+    flex: 1;
+    min-width: 0;
+    background: transparent;
+    color: var(--color-text-primary, #f3f4f6);
+    border: none;
+    outline: none;
+    font: inherit;
+    font-size: 11px;
+    padding: 2px 0;
+    cursor: pointer;
+    text-overflow: ellipsis;
+  }
+  .session-select option {
+    background: var(--color-background-primary, #111827);
+    color: var(--color-text-primary, #f3f4f6);
+  }
   .card {
     background: var(--color-background-secondary, rgba(148,163,184,0.08));
     border: 1px solid var(--color-border-primary, rgba(148,163,184,0.2));
@@ -163,9 +203,21 @@ const html = `<!doctype html>
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
     font-size: 11px;
     font-weight: 600;
     color: var(--color-text-secondary, #9ca3af);
+  }
+  .card-label > span:first-child {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .card-label > span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: right;
   }
   .metric-row {
     display: flex;
@@ -183,7 +235,8 @@ const html = `<!doctype html>
   .metric-hero.good { color: var(--color-text-success, #22c55e); }
   .metric-hero.warn { color: var(--color-text-warning, #f59e0b); }
   .metric-hero.bad  { color: var(--color-text-danger, #ef4444); }
-  .metric-hero.neutral { color: var(--color-text-primary, #f3f4f6); font-size: 18px; }
+  .metric-hero.neutral { color: var(--color-text-primary, #f3f4f6); }
+  .metric-hero.neutral-text { color: var(--color-text-primary, #f3f4f6); font-size: 18px; }
   .metric-big {
     font-size: 18px;
     font-weight: 700;

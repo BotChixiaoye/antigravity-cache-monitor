@@ -37,8 +37,6 @@ const DEFAULT_CONFIG = {
     { prefix: "gemini-4-carbon", limit: 1000000 },
     { prefix: "gemini-4-argon", limit: 1000000 },
     { prefix: "gemini-4-hydrogen", limit: 1000000 },
-    { prefix: "gemini-3", limit: 1000000 },
-    { prefix: "gemini-2.5", limit: 1000000 },
   ],
   cacheDropThreshold: 0.5,
   cacheExpiryGapSeconds: 300,
@@ -121,6 +119,23 @@ function formatModelShort(modelName) {
           .join(" ")
       : "";
     return `Gemini ${ver}${suffix}`;
+  }
+  const claudeNew = lowered.match(/^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-(.+))?$/);
+  if (claudeNew) {
+    const family = claudeNew[1].charAt(0).toUpperCase() + claudeNew[1].slice(1);
+    const ver = claudeNew[3] ? `${claudeNew[2]}.${claudeNew[3]}` : claudeNew[2];
+    const tailParts = (claudeNew[4] || "")
+      .split(/[-_]+/)
+      .filter((p) => p && !/^\d{8}$/.test(p))
+      .map((p) => p.charAt(0).toUpperCase() + p.slice(1));
+    const suffix = tailParts.length > 0 ? ` ${tailParts.join(" ")}` : "";
+    return `${family} ${ver}${suffix}`;
+  }
+  const claudeOld = lowered.match(/^claude-(\d+)(?:-(\d+))?-([a-z]+)(?:-(.+))?$/);
+  if (claudeOld) {
+    const family = claudeOld[3].charAt(0).toUpperCase() + claudeOld[3].slice(1);
+    const ver = claudeOld[2] ? `${claudeOld[1]}.${claudeOld[2]}` : claudeOld[1];
+    return `${family} ${ver}`;
   }
   return raw;
 }
@@ -252,15 +267,101 @@ function readActiveRecord() {
   return null;
 }
 
+const BRAIN_ROOTS = [
+  path.join(os.homedir(), ".gemini", "antigravity", "brain"),
+  path.join(os.homedir(), ".gemini", "antigravity-ide", "brain"),
+  path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
+];
+
+const summaryCache = new Map();
+
+function readConversationTitle(transcriptPath, mtimeMs, fallbackId) {
+  const cached = summaryCache.get(transcriptPath);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.title;
+  let title = "";
+  let fd = null;
+  try {
+    fd = fs.openSync(transcriptPath, "r");
+    const buf = Buffer.alloc(16384);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    const chunk = buf.toString("utf-8", 0, bytesRead);
+    for (const line of chunk.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let item;
+      try {
+        item = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (item.type === "USER_INPUT") {
+        const isExplicit =
+          item.source === "USER_EXPLICIT" ||
+          (typeof item.content === "string" && item.content.includes("<USER_REQUEST>"));
+        if (isExplicit) {
+          title = extractUserPrompt(item.content);
+          if (title) break;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  const finalTitle = title || fallbackId.slice(0, 8);
+  if (summaryCache.size > 64) summaryCache.clear();
+  summaryCache.set(transcriptPath, { mtimeMs, title: finalTitle });
+  return finalTitle;
+}
+
+function resolveConversationById(convId) {
+  if (!convId || !/^[a-zA-Z0-9_-]{1,128}$/.test(convId)) return null;
+  let best = null;
+  for (const brainDir of BRAIN_ROOTS) {
+    const logDir = path.join(brainDir, convId, ".system_generated", "logs");
+    const fullPath = path.join(logDir, "transcript_full.jsonl");
+    const compactPath = path.join(logDir, "transcript.jsonl");
+    const chosen = fs.existsSync(fullPath)
+      ? fullPath
+      : fs.existsSync(compactPath)
+        ? compactPath
+        : null;
+    if (!chosen) continue;
+    try {
+      const st = fs.statSync(chosen);
+      if (!best || st.mtimeMs > best.mtimeMs) {
+        best = { id: convId, transcriptPath: chosen, mtimeMs: st.mtimeMs };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return best;
+}
+
+function buildRecentConversations(discovered, target, activeId) {
+  const list = discovered.slice(0, 8);
+  if (target && !list.some((c) => c.id === target.id)) {
+    list.push(target);
+  }
+  return list.map((c) => ({
+    id: c.id,
+    title: readConversationTitle(c.transcriptPath, c.mtimeMs, c.id),
+    updatedAt: new Date(c.mtimeMs).toISOString(),
+    isActive: c.id === activeId,
+  }));
+}
+
 function discoverConversations() {
-  const roots = [
-    path.join(os.homedir(), ".gemini", "antigravity", "brain"),
-    path.join(os.homedir(), ".gemini", "antigravity-ide", "brain"),
-    path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
-  ];
   const found = new Map();
 
-  for (const brainDir of roots) {
+  for (const brainDir of BRAIN_ROOTS) {
     if (!fs.existsSync(brainDir)) continue;
     let entries = [];
     try {
@@ -695,20 +796,27 @@ function computeMetrics(requestedConvId) {
 
   let target = null;
   if (requestedConvId) {
-    target = discovered.find((c) => c.id === requestedConvId) || null;
+    target =
+      discovered.find((c) => c.id === requestedConvId) ||
+      resolveConversationById(requestedConvId) ||
+      null;
   }
+  const pinnedMissing = Boolean(requestedConvId && !target);
   if (!target && activeId) {
     target = discovered.find((c) => c.id === activeId) || null;
   }
   if (!target) {
     target = discovered[0] || null;
   }
+  const recentConversations = buildRecentConversations(discovered, target, activeId);
 
   if (!target) {
     return {
       ok: false,
       error: "尚未发现本地会话日志（发一条消息后点击刷新）",
       conversationId: null,
+      pinnedMissing,
+      recentConversations,
       model: "",
       modelLabel: "",
       updatedAt: null,
@@ -743,6 +851,8 @@ function computeMetrics(requestedConvId) {
       ok: false,
       error: "当前会话尚无模型调用记录",
       conversationId: target.id,
+      pinnedMissing,
+      recentConversations,
       model: "",
       modelLabel: "",
       updatedAt: null,
@@ -840,7 +950,7 @@ function computeMetrics(requestedConvId) {
     models: sessionModels,
   };
 
-  const isFirstStep = planners.length === 1 && latest.cacheReadTokens === 0;
+  const isFirstStep = planners.length === 1;
   const firstInTurn = currentTurn.steps[0];
   const firstIdx = planners.indexOf(firstInTurn);
   const refPrev = firstIdx > 0 ? planners[firstIdx - 1] : prev;
@@ -895,6 +1005,8 @@ function computeMetrics(requestedConvId) {
   return {
     ok: true,
     conversationId: target.id,
+    pinnedMissing,
+    recentConversations,
     model: latestModel,
     modelLabel,
     updatedAt: latest.createdAt,
@@ -925,7 +1037,7 @@ function computeMetrics(requestedConvId) {
 }
 
 const server = new Server(
-  { name: "cache-hit-monitor", version: "0.4.0" },
+  { name: "cache-hit-monitor", version: "0.4.1" },
   { capabilities: { tools: {}, resources: {} } }
 );
 
