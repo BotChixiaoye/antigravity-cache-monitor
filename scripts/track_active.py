@@ -19,6 +19,18 @@ def main() -> None:
         print("{}")
         return
 
+    is_subagent = bool(
+        payload.get("parentConversationId")
+        or payload.get("parent_conversation_id")
+        or payload.get("isSubagent")
+        or payload.get("is_subagent")
+        or payload.get("subagentRole")
+        or payload.get("swarmName")
+    )
+    if is_subagent:
+        print("{}")
+        return
+
     transcript_path = payload.get("transcriptPath")
     conv_id = payload.get("conversationId")
     if transcript_path and conv_id:

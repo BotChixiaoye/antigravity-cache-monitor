@@ -21,7 +21,7 @@
 
 ## 模型适配说明
 
-- **Gemini 4（已完整适配）**：内置官方上限（`Neon` `512k`，`Carbon / Argon / Hydrogen` `1M`），展示进度条、百分比与 `75%` 高水位提示。
+- **Gemini 4 / Helium（已完整适配）**：内置官方上限（`Neon` `512k`，`Carbon / Argon / Hydrogen / Helium` `1M`），展示进度条、百分比与 `75%` 高水位提示。
 - **Claude 及其他模型**：可正常开箱查看缓存命中率、未缓存输入、骤降步骤与真实绝对 token 数（实测 Antigravity 日志已统一 `input_tokens` 与 `cache_read_tokens` 互斥口径）；由于 Antigravity 中 Claude 的可用窗口上限（`200k` / `1M`）随版本与档位变化且未公开固定值，面板**不猜测分母**，仅展示绝对值。如果你明确自己当前档位的上限，可在 [`config.json`](./config.json) 中自行补充前缀条目。
 
 ## 环境要求
@@ -58,9 +58,15 @@ npm install --omit=dev
 {
   "geminiContextWindows": [
     { "prefix": "gemini-4-neon", "limit": 512000 },
+    { "prefix": "gemini-neon", "limit": 512000 },
     { "prefix": "gemini-4-carbon", "limit": 1000000 },
+    { "prefix": "gemini-carbon", "limit": 1000000 },
     { "prefix": "gemini-4-argon", "limit": 1000000 },
-    { "prefix": "gemini-4-hydrogen", "limit": 1000000 }
+    { "prefix": "gemini-argon", "limit": 1000000 },
+    { "prefix": "gemini-4-hydrogen", "limit": 1000000 },
+    { "prefix": "gemini-hydrogen", "limit": 1000000 },
+    { "prefix": "gemini-4-helium", "limit": 1000000 },
+    { "prefix": "gemini-helium", "limit": 1000000 }
   ],
   "cacheDropThreshold": 0.5,
   "cacheExpiryGapSeconds": 300,

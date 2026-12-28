@@ -1,9 +1,15 @@
 {
   "geminiContextWindows": [
     { "prefix": "gemini-4-neon", "limit": 512000 },
+    { "prefix": "gemini-neon", "limit": 512000 },
     { "prefix": "gemini-4-carbon", "limit": 1000000 },
+    { "prefix": "gemini-carbon", "limit": 1000000 },
     { "prefix": "gemini-4-argon", "limit": 1000000 },
-    { "prefix": "gemini-4-hydrogen", "limit": 1000000 }
+    { "prefix": "gemini-argon", "limit": 1000000 },
+    { "prefix": "gemini-4-hydrogen", "limit": 1000000 },
+    { "prefix": "gemini-hydrogen", "limit": 1000000 },
+    { "prefix": "gemini-4-helium", "limit": 1000000 },
+    { "prefix": "gemini-helium", "limit": 1000000 }
   ],
   "cacheDropThreshold": 0.5,
   "cacheExpiryGapSeconds": 300,

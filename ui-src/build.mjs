@@ -77,16 +77,14 @@ const html = `<!doctype html>
     font-weight: 600;
     padding: 1px 6px;
     border-radius: 999px;
-    background: rgba(139, 92, 246, 0.16);
-    color: #8b5cf6;
-    border: 1px solid rgba(139, 92, 246, 0.32);
+    background: rgba(139, 92, 246, 0.14);
+    color: #7c3aed;
+    border: 1px solid rgba(139, 92, 246, 0.3);
   }
-  @media (prefers-color-scheme: dark) {
-    .orch-tag {
-      background: rgba(167, 139, 250, 0.18);
-      color: #c4b5fd;
-      border-color: rgba(167, 139, 250, 0.34);
-    }
+  :root[data-theme="dark"] .orch-tag {
+    background: rgba(167, 139, 250, 0.18);
+    color: #c4b5fd;
+    border-color: rgba(167, 139, 250, 0.34);
   }
   .orch-bar {
     display: flex;
@@ -118,8 +116,8 @@ const html = `<!doctype html>
     color: var(--color-text-primary, #f3f4f6);
   }
   .orch-node-btn.selected {
-    background: rgba(56, 189, 248, 0.15);
-    border-color: rgba(56, 189, 248, 0.42);
+    background: var(--color-background-info, rgba(56, 189, 248, 0.15));
+    border-color: var(--color-border-info, rgba(56, 189, 248, 0.42));
     color: var(--color-text-primary, #f3f4f6);
     font-weight: 600;
   }
@@ -170,7 +168,7 @@ const html = `<!doctype html>
     flex-shrink: 0;
   }
   .session-tag.pinned {
-    background: rgba(56, 189, 248, 0.16);
+    background: var(--color-background-info, rgba(56, 189, 248, 0.16));
     color: var(--color-text-info, #0284c7);
   }
   .session-select {
@@ -318,8 +316,8 @@ const html = `<!doctype html>
     background: var(--color-background-tertiary, rgba(148,163,184,0.22));
   }
   .split-pill.selected {
-    background: rgba(56, 189, 248, 0.15);
-    border-color: rgba(56, 189, 248, 0.42);
+    background: var(--color-background-info, rgba(56, 189, 248, 0.15));
+    border-color: var(--color-border-info, rgba(56, 189, 248, 0.42));
   }
   .split-role {
     color: var(--color-text-secondary, #9ca3af);
@@ -381,18 +379,16 @@ const html = `<!doctype html>
   }
   .step-divider.active-model::before,
   .step-divider.active-model::after {
-    background: rgba(56, 189, 248, 0.35);
+    background: var(--color-border-info, rgba(56, 189, 248, 0.35));
   }
   .act-badge.act-handoff {
     background: rgba(139, 92, 246, 0.16);
     color: #7c3aed;
     font-weight: 600;
   }
-  @media (prefers-color-scheme: dark) {
-    .act-badge.act-handoff {
-      background: rgba(167, 139, 250, 0.18);
-      color: #c4b5fd;
-    }
+  :root[data-theme="dark"] .act-badge.act-handoff {
+    background: rgba(167, 139, 250, 0.18);
+    color: #c4b5fd;
   }
   .hint-warn {
     font-size: 11px;
@@ -520,11 +516,9 @@ const html = `<!doctype html>
     color: #9333ea;
     font-weight: 600;
   }
-  @media (prefers-color-scheme: dark) {
-    .act-badge.act-compact {
-      background: rgba(192, 132, 252, 0.18);
-      color: #c084fc;
-    }
+  :root[data-theme="dark"] .act-badge.act-compact {
+    background: rgba(192, 132, 252, 0.18);
+    color: #c084fc;
   }
   .compact-range {
     font-size: 11px;

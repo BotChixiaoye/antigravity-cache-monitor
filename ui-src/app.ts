@@ -47,6 +47,7 @@ interface SessionModelInfo {
   model: string;
   modelLabel: string;
   role: "plan" | "execute" | null;
+  retired?: boolean;
   contextLimit: number | null;
   isCurrent: boolean;
   latestTotalInput: number;
@@ -150,7 +151,7 @@ interface CacheMetrics {
   recentTurns: TurnEntry[];
 }
 
-const app = new App({ name: "Cache Hit Monitor", version: "0.4.1" }, {});
+const app = new App({ name: "Cache Hit Monitor", version: "0.4.2" }, {});
 
 let inFlight = false;
 let pendingFetch = false;
@@ -251,7 +252,9 @@ function render(data: CacheMetrics | null): void {
   }
 
   const orchModels = data.orchestration?.models || [];
-  const showOrchBar = Boolean(data.orchestration?.enabled || orchModels.length >= 2);
+  const activeOrchModels = orchModels.filter((m) => !m.retired);
+  const retiredOrchModels = orchModels.filter((m) => m.retired);
+  const showOrchBar = Boolean(data.orchestration?.enabled || activeOrchModels.length >= 2);
   const defaultModel = data.model;
   const hasSelected = Boolean(
     selectedModel && orchModels.some((m) => m.model === selectedModel)
@@ -281,18 +284,28 @@ function render(data: CacheMetrics | null): void {
     rateClass = "warn";
   }
 
+  const turnPhaseCounts = new Map<string, number>();
+  for (const m of data.currentTurnModels || []) {
+    if (m.phase) turnPhaseCounts.set(m.phase, (turnPhaseCounts.get(m.phase) || 0) + 1);
+  }
   const modelSplitsHtml =
     data.currentTurnModels && data.currentTurnModels.length >= 2
       ? `<div class="model-splits">${data.currentTurnModels
           .map((m) => {
-            const label =
+            const roleWord =
               m.phase === "plan"
                 ? "规划"
                 : m.phase === "execute"
                   ? "执行"
-                  : m.modelLabel;
+                  : "";
+            const dupPhase = Boolean(m.phase && (turnPhaseCounts.get(m.phase) || 0) > 1);
+            const label = roleWord
+              ? dupPhase
+                ? `${roleWord} ${m.modelLabel}`
+                : roleWord
+              : m.modelLabel;
             const isSel = m.model === activeViewModel;
-            const title = `${label} · ${m.modelLabel} (${m.model})｜${m.stepCount} 次请求 · 命中 ${(m.hitRate * 100).toFixed(1)}% · 未缓存 ${fmtTok(m.inputTokens)} · 输出 ${fmtTok(m.outputTokens)}`;
+            const title = `${roleWord ? `${roleWord} · ` : ""}${m.modelLabel} (${m.model})｜${m.stepCount} 次请求 · 命中 ${(m.hitRate * 100).toFixed(1)}% · 未缓存 ${fmtTok(m.inputTokens)} · 输出 ${fmtTok(m.outputTokens)}`;
             return `<button type="button" class="split-pill mono ${isSel ? "selected" : ""}" data-model="${esc(m.model)}" title="${esc(title)}"><span class="split-role">${esc(label)}</span> ${m.stepCount}次 · ${(m.hitRate * 100).toFixed(0)}% <span class="muted">· ${fmtTok(m.inputTokens)}</span></button>`;
           })
           .join("")}</div>`
@@ -339,7 +352,7 @@ function render(data: CacheMetrics | null): void {
     if (viewedModelInfo.isCurrent) {
       const primaryId = data.orchestration?.primaryModel;
       const primaryInfo = primaryId
-        ? orchModels.find((m) => m.model === primaryId) || null
+        ? activeOrchModels.find((m) => m.model === primaryId) || null
         : null;
       if (
         primaryInfo &&
@@ -353,7 +366,7 @@ function render(data: CacheMetrics | null): void {
         ctxProjectionHtml = `<div class="${projWarn ? "hint-warn" : "ctx-footnote"} mono">主力 ${esc(rolePrefix + primaryInfo.modelLabel)} (${fmtLimit(primaryInfo.contextLimit)})：上次实测 ${fmtTok(primaryInfo.latestTotalInput)} · 按当前预计 ${(projRatio * 100).toFixed(1)}%${projWarn ? "，建议留意压缩" : ""}</div>`;
       } else if (!isWarn && viewedLimit !== null) {
         let tightest: SessionModelInfo | null = null;
-        for (const m of orchModels) {
+        for (const m of activeOrchModels) {
           if (
             m.model === activeViewModel ||
             m.contextLimit === null ||
@@ -572,10 +585,11 @@ function render(data: CacheMetrics | null): void {
       : "";
 
   const orchBarHtml =
-    showOrchBar && orchModels.length > 0
-      ? `<div class="orch-bar">${orchModels
+    showOrchBar && activeOrchModels.length > 0
+      ? `<div class="orch-bar">${activeOrchModels
           .map((m, idx) => {
-            const rolePrefix = m.role === "plan" ? "规划 " : m.role === "execute" ? "执行 " : "";
+            const roleText = m.role === "plan" ? "规划" : m.role === "execute" ? "执行" : "";
+            const rolePrefix = roleText ? `${roleText} ` : "";
             const isSel = m.model === activeViewModel;
             const btnCls = isSel ? "orch-node-btn selected" : "orch-node-btn";
             const dot = m.isCurrent
@@ -583,15 +597,23 @@ function render(data: CacheMetrics | null): void {
               : "";
             const limitNote = m.contextLimit ? ` · 上限 ${fmtLimit(m.contextLimit)}` : "";
             const lastNote = ` · 上次实测 ${fmtTok(m.latestTotalInput)}（命中 ${fmtTok(m.latestCacheReadTokens)}）`;
-            const node = `<button type="button" class="${btnCls}" data-model="${esc(m.model)}" title="${esc(m.model + limitNote + lastNote)}">${esc(rolePrefix + m.modelLabel)}${dot}</button>`;
-            return idx > 0 ? `<span class="orch-arrow">→</span>${node}` : node;
+            const retiredSameRole = m.role
+              ? retiredOrchModels.filter((r) => r.role === m.role)
+              : [];
+            const retiredNote =
+              retiredSameRole.length > 0
+                ? ` · 原${roleText}：${retiredSameRole.map((r) => r.modelLabel).join("、")}`
+                : "";
+            const node = `<button type="button" class="${btnCls}" data-model="${esc(m.model)}" title="${esc(m.model + limitNote + lastNote + retiredNote)}">${esc(rolePrefix + m.modelLabel)}${dot}</button>`;
+            const sep = data.orchestration?.enabled && m.role === null ? "·" : "→";
+            return idx > 0 ? `<span class="orch-arrow">${sep}</span>${node}` : node;
           })
           .join("")}</div>`
       : "";
 
   const ctxLimitLabel =
     showOrchBar && viewedModelInfo
-      ? `${viewedModelInfo.isCurrent ? "最新实测" : "上次实测"} · ${
+      ? `${viewedModelInfo.isCurrent ? "最新实测" : viewedModelInfo.retired ? "曾用实测" : "上次实测"} · ${
           viewedLimit !== null ? `${viewedModelLabel} 上限` : "未设定分母"
         }`
       : viewedLimit !== null

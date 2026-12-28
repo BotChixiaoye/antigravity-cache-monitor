@@ -34,9 +34,15 @@ const DATA_DIR = parseDataDir();
 const DEFAULT_CONFIG = {
   geminiContextWindows: [
     { prefix: "gemini-4-neon", limit: 512000 },
+    { prefix: "gemini-neon", limit: 512000 },
     { prefix: "gemini-4-carbon", limit: 1000000 },
+    { prefix: "gemini-carbon", limit: 1000000 },
     { prefix: "gemini-4-argon", limit: 1000000 },
+    { prefix: "gemini-argon", limit: 1000000 },
     { prefix: "gemini-4-hydrogen", limit: 1000000 },
+    { prefix: "gemini-hydrogen", limit: 1000000 },
+    { prefix: "gemini-4-helium", limit: 1000000 },
+    { prefix: "gemini-helium", limit: 1000000 },
   ],
   cacheDropThreshold: 0.5,
   cacheExpiryGapSeconds: 300,
@@ -56,8 +62,16 @@ const TOOL_LABELS = {
   search_marketplace: "搜市场",
   invoke_subagent: "子代理",
   send_message: "子代理",
+  define_subagent: "子代理",
+  manage_subagents: "子代理",
   manage_task: "任务",
   call_mcp_tool: "MCP",
+  list_resources: "MCP",
+  read_resource: "MCP",
+  list_plugin_accounts: "账号",
+  swarm: "Swarm",
+  run_workflow: "工作流",
+  schedule: "定时",
   update_steps: "进度",
   update_focus: "进度",
   ask_question: "提问",
@@ -90,11 +104,18 @@ function lookupContextLimit(modelName, cfg) {
   return null;
 }
 
+function formatSuffixPart(p) {
+  if (p === "xhigh") return "XHigh";
+  return p.charAt(0).toUpperCase() + p.slice(1);
+}
+
 function formatModelShort(modelName) {
   if (!modelName) return "";
   const raw = String(modelName).trim();
   const lowered = raw.toLowerCase();
-  const g4Match = lowered.match(/^gemini-4-([a-z0-9]+)(?:-(.+))?$/);
+  const g4Match =
+    lowered.match(/^gemini-4-([a-z0-9]+)(?:-(.+))?$/) ||
+    lowered.match(/^gemini-(neon|carbon|argon|hydrogen|helium)(?:-(.+))?$/);
   if (g4Match) {
     const family = g4Match[1].charAt(0).toUpperCase() + g4Match[1].slice(1);
     const suffix = g4Match[2]
@@ -102,7 +123,7 @@ function formatModelShort(modelName) {
         g4Match[2]
           .split(/[-_]+/)
           .filter(Boolean)
-          .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+          .map(formatSuffixPart)
           .join(" ")
       : "";
     return `${family}${suffix}`;
@@ -115,7 +136,7 @@ function formatModelShort(modelName) {
         gLegacy[2]
           .split(/[-_]+/)
           .filter(Boolean)
-          .map((p) => p.charAt(0).toUpperCase() + p.slice(1))
+          .map(formatSuffixPart)
           .join(" ")
       : "";
     return `Gemini ${ver}${suffix}`;
@@ -127,7 +148,7 @@ function formatModelShort(modelName) {
     const tailParts = (claudeNew[4] || "")
       .split(/[-_]+/)
       .filter((p) => p && !/^\d{8}$/.test(p))
-      .map((p) => p.charAt(0).toUpperCase() + p.slice(1));
+      .map(formatSuffixPart);
     const suffix = tailParts.length > 0 ? ` ${tailParts.join(" ")}` : "";
     return `${family} ${ver}${suffix}`;
   }
@@ -275,14 +296,15 @@ const BRAIN_ROOTS = [
 
 const summaryCache = new Map();
 
-function readConversationTitle(transcriptPath, mtimeMs, fallbackId) {
+function inspectConversationHeader(transcriptPath, mtimeMs, fallbackId) {
   const cached = summaryCache.get(transcriptPath);
-  if (cached && cached.mtimeMs === mtimeMs) return cached.title;
+  if (cached && cached.mtimeMs === mtimeMs) return cached;
   let title = "";
+  let isInteractive = false;
   let fd = null;
   try {
     fd = fs.openSync(transcriptPath, "r");
-    const buf = Buffer.alloc(16384);
+    const buf = Buffer.alloc(65536);
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
     const chunk = buf.toString("utf-8", 0, bytesRead);
     for (const line of chunk.split(/\r?\n/)) {
@@ -298,8 +320,12 @@ function readConversationTitle(transcriptPath, mtimeMs, fallbackId) {
           item.source === "USER_EXPLICIT" ||
           (typeof item.content === "string" && item.content.includes("<USER_REQUEST>"));
         if (isExplicit) {
-          title = extractUserPrompt(item.content);
-          if (title) break;
+          isInteractive = true;
+          const candidateTitle = extractUserPrompt(item.content);
+          if (candidateTitle) {
+            title = candidateTitle;
+            break;
+          }
         }
       }
     }
@@ -314,10 +340,14 @@ function readConversationTitle(transcriptPath, mtimeMs, fallbackId) {
       }
     }
   }
-  const finalTitle = title || fallbackId.slice(0, 8);
-  if (summaryCache.size > 64) summaryCache.clear();
-  summaryCache.set(transcriptPath, { mtimeMs, title: finalTitle });
-  return finalTitle;
+  const entry = {
+    mtimeMs,
+    title: title || fallbackId.slice(0, 8),
+    isInteractive,
+  };
+  if (summaryCache.size > 128) summaryCache.clear();
+  summaryCache.set(transcriptPath, entry);
+  return entry;
 }
 
 function resolveConversationById(convId) {
@@ -352,7 +382,8 @@ function buildRecentConversations(discovered, target, activeId) {
   }
   return list.map((c) => ({
     id: c.id,
-    title: readConversationTitle(c.transcriptPath, c.mtimeMs, c.id),
+    title:
+      c.title || inspectConversationHeader(c.transcriptPath, c.mtimeMs, c.id).title,
     updatedAt: new Date(c.mtimeMs).toISOString(),
     isActive: c.id === activeId,
   }));
@@ -410,9 +441,21 @@ function discoverConversations() {
     }
   }
 
-  return Array.from(found.values())
+  const candidates = Array.from(found.values())
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, 12);
+    .slice(0, 48)
+    .map((c) => {
+      const header = inspectConversationHeader(c.transcriptPath, c.mtimeMs, c.id);
+      return {
+        ...c,
+        title: header.title,
+        isInteractive: header.isInteractive,
+      };
+    });
+
+  const interactive = candidates.filter((c) => c.isInteractive);
+  const other = candidates.filter((c) => !c.isInteractive);
+  return interactive.length > 0 ? interactive.slice(0, 12) : other.slice(0, 12);
 }
 
 let transcriptCache = null;
@@ -445,8 +488,11 @@ function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
   let pendingCompactionStep = null;
   let hasOrchestration = false;
   let currentPhase = null;
+  let explicitPlanSignal = false;
   let plannerModel = "";
   let executorModel = "";
+  const plannerModelSet = new Set();
+  const executorModelSet = new Set();
   const lastStepByModel = new Map();
 
   for (const line of lines) {
@@ -473,6 +519,7 @@ function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
       if (isExplicit) {
         if (hasOrchestration) {
           currentPhase = "plan";
+          explicitPlanSignal = false;
         }
         turnCounter += 1;
         currentTurn = {
@@ -490,12 +537,14 @@ function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
       ) {
         hasOrchestration = true;
         currentPhase = "execute";
+        explicitPlanSignal = false;
       } else if (
         sysContent.includes("[plan review]") ||
         sysContent.includes("Plan mode is on")
       ) {
         hasOrchestration = true;
         currentPhase = "plan";
+        explicitPlanSignal = true;
       }
     } else if (isCompactionType) {
       const inputTokens = Number(item.input_tokens || 0);
@@ -598,15 +647,39 @@ function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
       if (handoffAction === "to_execute") {
         hasOrchestration = true;
         stepPhase = "plan";
-        if (!plannerModel && model) plannerModel = model;
+        if (model) {
+          plannerModel = model;
+          plannerModelSet.add(model);
+          if (executorModel === model) executorModel = "";
+        }
       } else if (handoffAction === "to_plan") {
         hasOrchestration = true;
         stepPhase = "execute";
-        if (!executorModel && model) executorModel = model;
-      } else {
-        if (stepPhase === "execute" && !executorModel && model) executorModel = model;
-        else if (stepPhase === "plan" && !plannerModel && model) plannerModel = model;
+        if (model) {
+          executorModel = model;
+          executorModelSet.add(model);
+          if (plannerModel === model) plannerModel = "";
+        }
+      } else if (stepPhase === "execute") {
+        if (model) {
+          executorModel = model;
+          executorModelSet.add(model);
+          if (plannerModel === model) plannerModel = "";
+        }
+      } else if (stepPhase === "plan") {
+        if (model) {
+          if (!plannerModel || model === plannerModel || explicitPlanSignal) {
+            plannerModel = model;
+            plannerModelSet.add(model);
+            if (executorModel === model) executorModel = "";
+          } else {
+            // A different model responded after USER_INPUT without explicit plan handoff:
+            // treat as standalone rather than guessing it replaced the planner.
+            stepPhase = null;
+          }
+        }
       }
+      explicitPlanSignal = false;
 
       const stepObj = {
         stepIndex,
@@ -668,8 +741,10 @@ function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
 
       if (handoffAction === "to_execute") {
         currentPhase = "execute";
+        explicitPlanSignal = false;
       } else if (handoffAction === "to_plan") {
         currentPhase = "plan";
+        explicitPlanSignal = true;
       }
     }
   }
@@ -677,17 +752,17 @@ function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
   if (hasOrchestration) {
     for (const s of planners) {
       if (!s.phase && s.model) {
-        if (plannerModel && s.model === plannerModel) s.phase = "plan";
-        else if (executorModel && s.model === executorModel) s.phase = "execute";
+        if (plannerModelSet.has(s.model)) s.phase = "plan";
+        else if (executorModelSet.has(s.model)) s.phase = "execute";
       }
       if (s.handoff) {
         if (!s.handoff.fromPhase && s.handoff.fromModel) {
-          if (plannerModel && s.handoff.fromModel === plannerModel) s.handoff.fromPhase = "plan";
-          else if (executorModel && s.handoff.fromModel === executorModel) s.handoff.fromPhase = "execute";
+          if (plannerModelSet.has(s.handoff.fromModel)) s.handoff.fromPhase = "plan";
+          else if (executorModelSet.has(s.handoff.fromModel)) s.handoff.fromPhase = "execute";
         }
         if (!s.handoff.toPhase && s.handoff.toModel) {
-          if (plannerModel && s.handoff.toModel === plannerModel) s.handoff.toPhase = "plan";
-          else if (executorModel && s.handoff.toModel === executorModel) s.handoff.toPhase = "execute";
+          if (plannerModelSet.has(s.handoff.toModel)) s.handoff.toPhase = "plan";
+          else if (executorModelSet.has(s.handoff.toModel)) s.handoff.toPhase = "execute";
         }
       }
     }
@@ -774,6 +849,8 @@ function parseTranscript(transcriptPath, cfg = DEFAULT_CONFIG) {
       enabled: hasOrchestration,
       plannerModel,
       executorModel,
+      plannerModels: Array.from(plannerModelSet),
+      executorModels: Array.from(executorModelSet),
     },
   };
   if (fileStat) {
@@ -792,12 +869,55 @@ function computeMetrics(requestedConvId) {
   const cfg = loadConfig();
   const discovered = discoverConversations();
   const active = readActiveRecord();
-  const activeId = active?.conversationId || discovered[0]?.id || null;
+  const hasInteractiveDiscovered = discovered.some((c) => c.isInteractive);
+  let activeIsInteractive = null;
+  if (active?.conversationId && active?.transcriptPath && fs.existsSync(active.transcriptPath)) {
+    try {
+      const st = fs.statSync(active.transcriptPath);
+      activeIsInteractive = inspectConversationHeader(
+        active.transcriptPath,
+        st.mtimeMs,
+        active.conversationId
+      ).isInteractive;
+    } catch {
+      activeIsInteractive = null;
+    }
+  }
+  const usableActiveId =
+    active?.conversationId && (!hasInteractiveDiscovered || activeIsInteractive !== false)
+      ? active.conversationId
+      : null;
+  const activeId = usableActiveId || discovered[0]?.id || null;
 
   let target = null;
   if (requestedConvId) {
+    let activeMatch = null;
+    if (
+      active?.conversationId === requestedConvId &&
+      active?.transcriptPath &&
+      fs.existsSync(active.transcriptPath)
+    ) {
+      try {
+        const st = fs.statSync(active.transcriptPath);
+        const header = inspectConversationHeader(
+          active.transcriptPath,
+          st.mtimeMs,
+          active.conversationId
+        );
+        activeMatch = {
+          id: active.conversationId,
+          transcriptPath: active.transcriptPath,
+          mtimeMs: Math.max(st.mtimeMs, (active.updatedAt || 0) * 1000),
+          title: header.title,
+          isInteractive: header.isInteractive,
+        };
+      } catch {
+        activeMatch = null;
+      }
+    }
     target =
       discovered.find((c) => c.id === requestedConvId) ||
+      activeMatch ||
       resolveConversationById(requestedConvId) ||
       null;
   }
@@ -908,29 +1028,36 @@ function computeMetrics(requestedConvId) {
       distinctModels.push(p.model);
     }
   }
-  if (
-    orchestrationMeta.enabled &&
-    orchestrationMeta.plannerModel &&
-    orchestrationMeta.executorModel
-  ) {
+  if (orchestrationMeta.enabled) {
     distinctModels.sort((a, b) => {
-      const rank = (m) =>
-        m === orchestrationMeta.plannerModel ? 0 : m === orchestrationMeta.executorModel ? 1 : 2;
+      const rank = (m) => {
+        if (m === orchestrationMeta.plannerModel) return 0;
+        if (m === orchestrationMeta.executorModel) return 1;
+        if (m === latestModel) return 2;
+        return 3;
+      };
       return rank(a) - rank(b);
     });
   }
   const sessionModels = distinctModels.map((m) => {
     const lastStep = lastByModel.get(m) || null;
+    const isCurrentPlanner = orchestrationMeta.enabled && m === orchestrationMeta.plannerModel;
+    const isCurrentExecutor = orchestrationMeta.enabled && m === orchestrationMeta.executorModel;
+    let role = null;
+    if (orchestrationMeta.enabled) {
+      if (isCurrentPlanner) role = "plan";
+      else if (isCurrentExecutor) role = "execute";
+      else if (orchestrationMeta.plannerModels.includes(m)) role = "plan";
+      else if (orchestrationMeta.executorModels.includes(m)) role = "execute";
+    }
+    const isActiveRole = !orchestrationMeta.enabled
+      ? true
+      : isCurrentPlanner || isCurrentExecutor || m === latestModel;
     return {
       model: m,
       modelLabel: formatModelShort(m),
-      role: orchestrationMeta.enabled
-        ? m === orchestrationMeta.plannerModel
-          ? "plan"
-          : m === orchestrationMeta.executorModel
-            ? "execute"
-            : null
-        : null,
+      role,
+      retired: Boolean(orchestrationMeta.enabled && !isActiveRole),
       contextLimit: lookupContextLimit(m, cfg),
       isCurrent: m === latestModel,
       latestTotalInput: lastStep ? lastStep.totalInput : 0,
@@ -975,7 +1102,7 @@ function computeMetrics(requestedConvId) {
   if (contextLimit !== null) {
     let tightest = null;
     for (const m of sessionModels) {
-      if (m.model === latestModel || m.contextLimit === null || m.contextLimit >= contextLimit) {
+      if (m.retired || m.model === latestModel || m.contextLimit === null || m.contextLimit >= contextLimit) {
         continue;
       }
       if (!tightest || m.contextLimit < tightest.contextLimit) {
@@ -1037,7 +1164,7 @@ function computeMetrics(requestedConvId) {
 }
 
 const server = new Server(
-  { name: "cache-hit-monitor", version: "0.4.1" },
+  { name: "cache-hit-monitor", version: "0.4.2" },
   { capabilities: { tools: {}, resources: {} } }
 );
 
@@ -1080,6 +1207,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {},
         additionalProperties: false,
       },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
       _meta: {
         ui: { resourceUri: APP_URI },
         "com.google.antigravity/ui": {
@@ -1096,6 +1229,12 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           conversationId: { type: "string" },
         },
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
       },
       _meta: {
         ui: { visibility: ["app"] },

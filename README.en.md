@@ -23,7 +23,7 @@ A **simple, focused little tool** for **Google Antigravity** — right in the si
 
 ## Model Compatibility
 
-- **Gemini 4 (Fully Supported)**: Built-in verified limits (`Neon`: `512k`; `Carbon / Argon / Hydrogen`: `1M`) with progress bar, percentage, and `75%` compaction warning.
+- **Gemini 4 / Helium (Fully Supported)**: Built-in verified limits (`Neon`: `512k`; `Carbon / Argon / Hydrogen / Helium`: `1M`) with progress bar, percentage, and `75%` compaction warning.
 - **Claude & Other Models**: Cache hit rate, uncached input, step drops, and exact absolute token counts work out of the box (Antigravity normalizes `input_tokens` and `cache_read_tokens` consistently). Because Antigravity does not expose a single fixed Claude window limit (`200k` vs `1M` varies by version and tier), the monitor intentionally avoids guessing a denominator and shows absolute tokens only. If you know your tier's limit, you can add a prefix entry in [`config.json`](./config.json).
 
 ## Requirements
@@ -60,9 +60,15 @@ Edit [`config.json`](./config.json) to adjust model limits or alert thresholds:
 {
   "geminiContextWindows": [
     { "prefix": "gemini-4-neon", "limit": 512000 },
+    { "prefix": "gemini-neon", "limit": 512000 },
     { "prefix": "gemini-4-carbon", "limit": 1000000 },
+    { "prefix": "gemini-carbon", "limit": 1000000 },
     { "prefix": "gemini-4-argon", "limit": 1000000 },
-    { "prefix": "gemini-4-hydrogen", "limit": 1000000 }
+    { "prefix": "gemini-argon", "limit": 1000000 },
+    { "prefix": "gemini-4-hydrogen", "limit": 1000000 },
+    { "prefix": "gemini-hydrogen", "limit": 1000000 },
+    { "prefix": "gemini-4-helium", "limit": 1000000 },
+    { "prefix": "gemini-helium", "limit": 1000000 }
   ],
   "cacheDropThreshold": 0.5,
   "cacheExpiryGapSeconds": 300,
